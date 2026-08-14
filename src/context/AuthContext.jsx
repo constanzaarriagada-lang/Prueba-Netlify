@@ -1,51 +1,85 @@
-// Contexto de autenticación. Hoy es un MOCK (selector manual de usuario en el
-// header) para poder ver el dashboard funcionando sin Supabase Auth conectado.
-// Cuando se conecte Supabase, este provider es el único lugar que hay que
-// cambiar: reemplazar el estado local por supabase.auth.getSession() /
-// onAuthStateChange(), y leer el rol desde la tabla de usuarios/roles de RLS.
-import { createContext, useContext, useMemo, useState } from 'react'
+// Contexto de autenticación con Supabase Auth real.
+// El rol del usuario viene de user.user_metadata.rol ("ejecutivo" | "visualizador")
+// y, para los ejecutivos, su cartera viene de user.user_metadata.nombre_ejecutivo
+// (debe coincidir con la columna `ejecutivo` de la tabla clientes_health).
+// Este provider es el único lugar de la app que habla con supabase.auth.
+import { createContext, useContext, useEffect, useMemo, useState } from 'react'
+import { supabase, isSupabaseConfigured } from '../lib/supabaseClient'
 import { ROLES } from '../utils/constants'
 
 const AuthContext = createContext(null)
 
-// Usuarios de ejemplo para el selector de "sesión" mientras no hay login real.
-export const MOCK_USERS = [
-  {
-    email: 'director@laudus.cl',
-    nombre: 'Directorio Laudus',
-    rol: ROLES.VISUALIZADOR,
-  },
-  {
-    email: 'maria.bermudez@laudus.cl',
-    nombre: 'María Bermúdez',
-    rol: ROLES.EJECUTIVO,
-  },
-  {
-    email: 'cristian.rodriguez@laudus.cl',
-    nombre: 'Cristian Rodríguez',
-    rol: ROLES.EJECUTIVO,
-  },
-  {
-    email: 'alexander.hermosilla@laudus.cl',
-    nombre: 'Alexander Hermosilla',
-    rol: ROLES.EJECUTIVO,
-  },
-]
+function buildUser(session) {
+  const authUser = session?.user
+  if (!authUser) return null
+
+  const metadata = authUser.user_metadata ?? {}
+  const rol = metadata.rol === ROLES.EJECUTIVO ? ROLES.EJECUTIVO : ROLES.VISUALIZADOR
+
+  return {
+    id: authUser.id,
+    email: authUser.email,
+    rol,
+    // Cartera del ejecutivo: debe calzar con la columna `ejecutivo` de clientes_health.
+    nombreEjecutivo: metadata.nombre_ejecutivo ?? null,
+    nombre: metadata.nombre_ejecutivo || metadata.nombre || authUser.email,
+  }
+}
 
 export function AuthProvider({ children }) {
-  const [currentUser, setCurrentUser] = useState(MOCK_USERS[1])
+  const [session, setSession] = useState(null)
+  const [loading, setLoading] = useState(isSupabaseConfigured)
+
+  useEffect(() => {
+    if (!isSupabaseConfigured) {
+      setLoading(false)
+      return
+    }
+
+    supabase.auth.getSession().then(({ data }) => {
+      setSession(data.session)
+      setLoading(false)
+    })
+
+    // Mantiene la sesión sincronizada (login, logout, refresh de token, recarga de página).
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, nuevaSesion) => {
+      setSession(nuevaSesion)
+    })
+
+    return () => listener.subscription.unsubscribe()
+  }, [])
+
+  const currentUser = useMemo(() => buildUser(session), [session])
 
   const value = useMemo(
     () => ({
+      session,
       currentUser,
-      setCurrentUserByEmail: (email) => {
-        const user = MOCK_USERS.find((u) => u.email === email)
-        if (user) setCurrentUser(user)
+      loading,
+      isAuthenticated: Boolean(currentUser),
+      isEjecutivo: currentUser?.rol === ROLES.EJECUTIVO,
+      isVisualizador: currentUser?.rol === ROLES.VISUALIZADOR,
+
+      async signIn(email, password) {
+        if (!isSupabaseConfigured) {
+          return { error: 'Supabase no está configurado. Define VITE_SUPABASE_URL y VITE_SUPABASE_ANON_KEY.' }
+        }
+        const { error } = await supabase.auth.signInWithPassword({ email, password })
+        if (error) {
+          return { error: 'Correo o contraseña incorrectos.' }
+        }
+        return { error: null }
       },
-      isEjecutivo: currentUser.rol === ROLES.EJECUTIVO,
-      isVisualizador: currentUser.rol === ROLES.VISUALIZADOR,
+
+      async signOut() {
+        if (!isSupabaseConfigured) {
+          setSession(null)
+          return
+        }
+        await supabase.auth.signOut()
+      },
     }),
-    [currentUser]
+    [session, currentUser, loading]
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
